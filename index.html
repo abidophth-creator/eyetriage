@@ -22,6 +22,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- Eye Casualty Triage · v4.32 · build 2026-06-28.5 -->
 <title>Eye Casualty Triage Tool v4</title>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
@@ -2870,7 +2871,7 @@
   <div class="header-left">
     <div class="header-logo">EC</div>
     <div>
-      <div class="header-title"><span class="live-dot" id="liveDot"></span>Eye Casualty Triage Support</div>
+      <div class="header-title"><span class="live-dot" id="liveDot"></span>Eye Casualty Triage Support <span id="appVersionBadge" style="font-size:9px;font-weight:600;opacity:.55;letter-spacing:.05em;vertical-align:middle"></span></div>
       <div class="header-subtitle">Clinical Decision Support Tool</div>
     </div>
   </div>
@@ -4759,6 +4760,8 @@ const MANDATORY_ESCALATION = [
 let complaints = [];
 let patientLog = JSON.parse(localStorage.getItem('eyeTriageLog') || '[]');
 let slots = JSON.parse(localStorage.getItem('eyeSlots') || '{}');
+const APP_VERSION = '4.32';
+const APP_BUILD = '2026-06-28.5';
 let complaintCount = 0;
 
 // PROTOCOL2 declared here — populated after DEFAULT_PROTOCOL is defined below
@@ -6187,6 +6190,9 @@ function init() {
   if (typeof populateDxList === "function") populateDxList();
   updateBackupCountdown();
   setInterval(updateBackupCountdown, 15000);
+  const vb = document.getElementById('appVersionBadge');
+  if (vb) { vb.textContent = 'v' + APP_VERSION; vb.title = 'Build ' + APP_BUILD; }
+  try { console.log('Eye Casualty Triage v' + APP_VERSION + ' · build ' + APP_BUILD); } catch(e) {}
 
   // 4. Database location + backup age displays
   updateDbFolderDisplay();
@@ -6203,18 +6209,25 @@ function offerFormRecovery() {
   const d = saved.data;
   const when = saved.savedAt ? new Date(saved.savedAt).toLocaleString('en-GB') : 'a previous session';
   const who = (d.firstname || d.surname) ? `${d.firstname||''} ${d.surname||''}`.trim() : 'an un-named patient';
-  // Use a small delay so it appears after the page settles
+  // Non-blocking banner (a native confirm() would freeze the whole page)
   setTimeout(() => {
-    const restore = confirm(
-      'Recover unsaved triage entry?\n\n' +
-      'An entry for ' + who + ' was being filled in but not saved when the tool last closed (' + when + ').\n\n' +
-      'Press OK to restore it into the form, or Cancel to discard it.'
-    );
-    if (restore) {
+    if (document.getElementById('formRecoveryBanner')) return;
+    const bar = document.createElement('div');
+    bar.id = 'formRecoveryBanner';
+    bar.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:14px;z-index:9999;background:var(--navy);color:#fff;padding:12px 16px;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.28);display:flex;align-items:center;gap:12px;max-width:94vw;font-family:\'IBM Plex Sans\',sans-serif;font-size:12px;flex-wrap:wrap';
+    bar.innerHTML =
+      '<span>📝 Unsaved entry for <strong>' + String(who).replace(/</g,'&lt;') + '</strong> from ' + when + '</span>' +
+      '<button id="frRestore" style="padding:7px 14px;background:#fff;color:var(--navy);border:none;border-radius:6px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;white-space:nowrap">Restore</button>' +
+      '<button id="frDiscard" style="padding:7px 12px;background:transparent;color:#fff;border:1px solid rgba(255,255,255,.5);border-radius:6px;font-size:12px;cursor:pointer;font-family:inherit;white-space:nowrap">Discard</button>';
+    document.body.appendChild(bar);
+    document.getElementById('frRestore').onclick = () => {
+      bar.remove();
       if (typeof restoreFormFromAutosave === 'function') restoreFormFromAutosave(d);
-    } else {
+    };
+    document.getElementById('frDiscard').onclick = () => {
+      bar.remove();
       try { localStorage.removeItem(AUTOSAVE_KEY); } catch(e) {}
-    }
+    };
   }, 600);
 }
 
@@ -7083,6 +7096,7 @@ function applyDxSuggestion(key, silent) {
 // service for transcription. The button is labelled accordingly in the UI.
 let _dictRec = null;
 let _dictBase = '';
+let _dictUserStop = false;
 // Focus the quick-entry box so Windows voice typing (Win + H) lands in it
 function focusForWinH() {
   const box = document.getElementById('shBox');
@@ -7097,7 +7111,8 @@ function toggleDictation() {
     focusForWinH();
     return;
   }
-  if (_dictRec) { try { _dictRec.stop(); } catch(e) {} return; }
+  if (_dictRec) { _dictUserStop = true; try { _dictRec.stop(); } catch(e) {} return; }
+  _dictUserStop = false;
   const rec = new SR();
   rec.lang = 'en-GB';
   rec.continuous = true;
@@ -7106,12 +7121,23 @@ function toggleDictation() {
   rec.onresult = (e) => {
     const box = document.getElementById('shBox');
     if (!box) return;
-    // Android-safe: rebuild the WHOLE session transcript from e.results every
-    // event rather than accumulating. Android Chrome re-delivers the same final
-    // phrases repeatedly; a full rebuild is idempotent so nothing can duplicate.
+    // Android-safe rebuild WITH chunk deduplication. Android Chrome both
+    // (a) re-delivers identical final chunks and (b) sends cumulative interim
+    // chunks that repeat already-final text. Rules per chunk, case-insensitive:
+    //   · identical / already at the end of the session → skip
+    //   · chunk that extends the whole session (cumulative) → replace session
+    //   · otherwise → append
     let session = '';
-    for (let i = 0; i < e.results.length; i++) session += e.results[i][0].transcript + ' ';
-    session = session.replace(/\s+/g, ' ').trim();
+    const norm = s => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    for (let i = 0; i < e.results.length; i++) {
+      const t = (e.results[i][0].transcript || '').replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      if (!session) { session = t; continue; }
+      const ns = norm(session), nt = norm(t);
+      if (nt === ns || ns.endsWith(nt)) continue;
+      if (nt.startsWith(ns)) { session = t; continue; }
+      session += ' ' + t;
+    }
     box.value = _dictBase ? (_dictBase + ' ' + session) : session;
     box.scrollTop = box.scrollHeight;
   };
@@ -7119,8 +7145,18 @@ function toggleDictation() {
     _dictRec = null;
     if (btn) { btn.textContent = '🎙 Dictate'; btn.style.background = 'white'; btn.style.color = 'var(--navy)'; }
   };
-  rec.onend = reset;
+  rec.onend = () => {
+    // Android often ends the session by itself after a pause — restart
+    // seamlessly unless the user actually pressed Stop.
+    if (!_dictUserStop) {
+      const box = document.getElementById('shBox');
+      _dictBase = (box && box.value || '').trim();
+      try { rec.start(); return; } catch(err) { /* fall through to reset */ }
+    }
+    reset();
+  };
   rec.onerror = (e) => {
+    _dictUserStop = true;
     reset();
     const err = e && e.error;
     if (err === 'not-allowed' || err === 'service-not-allowed') {
@@ -10735,7 +10771,7 @@ function fsApiSupported() {
 
 // Build the backup payload (shared by every save path)
 function buildBackupPayload() {
-  const payload = { _version: 2, _tool: 'EyeCasualtyTriage', _exported: new Date().toISOString(), keys: {} };
+  const payload = { _version: 2, _appVersion: (typeof APP_VERSION !== 'undefined' ? APP_VERSION : '?'), _build: (typeof APP_BUILD !== 'undefined' ? APP_BUILD : '?'), _tool: 'EyeCasualtyTriage', _exported: new Date().toISOString(), keys: {} };
   try { localStorage.setItem('eyeTriageLog', JSON.stringify(patientLog)); } catch(e) {}
   BACKUP_KEYS.forEach(k => {
     const v = localStorage.getItem(k);
