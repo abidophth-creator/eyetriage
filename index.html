@@ -2728,8 +2728,8 @@
   html[data-layout="rapid"] .btn-row button, html[data-layout="rapid"] .btn-submit,
   html[data-layout="rapid"] .btn-print, html[data-layout="rapid"] .btn-clear { padding: 11px !important; }
 
-  /* Phones stack vertically; larger screens keep the strip and pan sideways */
-  @media (max-width: 760px) {
+  /* Phones & tablets stack vertically; larger screens keep the strip */
+  @media (max-width: 1024px) {
     html[data-layout="rapid"] #tab-triage.active { display: block; }
     html[data-layout="rapid"] .wrap { margin: 6px; }
     /* 16px inputs stop iOS auto-zoom on focus; bigger touch targets */
@@ -2738,7 +2738,7 @@
     html[data-layout="rapid"] .field textarea,
     html[data-layout="rapid"] #shBox { font-size: 16px; padding: 10px 12px; }
     html[data-layout="rapid"] #shBox { min-height: 96px; }
-    html[data-layout="rapid"] #dictBtn { display: none; } /* phone keyboards have their own mic */
+    /* Dictate stays visible on phones — works over https; keyboard mic is the backup */
     /* Action row: 2 columns of big thumb-sized buttons */
     html[data-layout="rapid"] #tab-triage div[style*="repeat(6,1fr)"] {
       grid-template-columns: repeat(2, 1fr) !important;
@@ -2747,7 +2747,40 @@
     html[data-layout="rapid"] .btn-print, html[data-layout="rapid"] .btn-clear { padding: 13px !important; font-size: 14px; }
     /* On-call bar wraps into a tidy 2-col grid */
     html[data-layout="rapid"] #onCallTopBlock > div:last-child { display: grid !important; grid-template-columns: 1fr 1fr; gap: 8px; }
+    /* Slimmer chrome on small screens */
+    html[data-layout="rapid"] .header { padding: 8px 14px; }
+    html[data-layout="rapid"] .header-subtitle, html[data-layout="rapid"] .header-date { display: none; }
+    html[data-layout="rapid"] .tabs { padding: 0 6px; top: 52px; overflow-x: auto; }
+    html[data-layout="rapid"] .tab { padding: 10px 12px; font-size: 12px; white-space: nowrap; }
+    html[data-layout="rapid"] .section-header { padding: 6px 10px; }
+    html[data-layout="rapid"] .section-header h3 { font-size: 11px; }
+    html[data-layout="rapid"] .section-body { padding: 8px; }
+    html[data-layout="rapid"] .section { margin-bottom: 8px; border-radius: 7px; }
+    html[data-layout="rapid"] .grid-2, html[data-layout="rapid"] .grid-3, html[data-layout="rapid"] .grid-4 { grid-template-columns: 1fr 1fr; gap: 7px; }
+    html[data-layout="rapid"] .section-summary,
+    html[data-layout="rapid"] div[style*="click to edit"] { display: none !important; }
+    /* Quick-entry: buttons in a clean row, hide the long helper sentence */
+    html[data-layout="rapid"] #dictBtn { flex: 1; }
+    html[data-layout="rapid"] #shParseBtn { flex: 1; }
+    html[data-layout="rapid"] #dictBtn ~ span, html[data-layout="rapid"] #shParseBtn + span { display: none; }
+    html[data-layout="rapid"] #onCallTopBlock { padding: 6px 10px; }
+    html[data-layout="rapid"] #onCallTopBlock .field label { font-size: 9px; }
   }
+
+
+  /* ── BACKUP COUNTDOWN PILL — always visible, tap = save + email backup ── */
+  #backupCountdown {
+    position: fixed; left: 14px; bottom: 14px; z-index: 9500;
+    background: var(--navy); color: #fff; border: none;
+    padding: 9px 16px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; font-family: 'IBM Plex Sans', sans-serif;
+    display: none; align-items: center; gap: 6px; cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0,0,0,.22);
+  }
+  #backupCountdown.overdue { background: var(--red); animation: bkpulse 1.6s infinite; }
+  @keyframes bkpulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+  @media (max-width: 1024px) { #backupCountdown { bottom: 92px; left: 10px; } }
+  @media print { #backupCountdown { display: none !important; } }
 
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
@@ -6152,6 +6185,8 @@ function init() {
   startBackupReminder();
 
   if (typeof populateDxList === "function") populateDxList();
+  updateBackupCountdown();
+  setInterval(updateBackupCountdown, 15000);
 
   // 4. Database location + backup age displays
   updateDbFolderDisplay();
@@ -6253,7 +6288,11 @@ function showBackupReminderBanner(count, mins) {
   document.body.appendChild(bar);
   document.getElementById('bkRemindNow').onclick = () => {
     bar.remove();
-    if (typeof exportFullBackup === 'function') exportFullBackup();
+    // Phones: hand straight to the email/share sheet; desktops keep the file export
+    let shareable = false;
+    try { shareable = !!(navigator.canShare && navigator.canShare({ files: [new File(['x'],'x.json',{type:'application/json'})] })); } catch(e) {}
+    if (shareable && typeof emailBackup === 'function') emailBackup();
+    else if (typeof exportFullBackup === 'function') exportFullBackup();
   };
   document.getElementById('bkRemindLater').onclick = () => {
     bar.remove();
@@ -7067,15 +7106,13 @@ function toggleDictation() {
   rec.onresult = (e) => {
     const box = document.getElementById('shBox');
     if (!box) return;
-    // Rebuild: committed text + finalised phrases + current in-flight (interim) phrase.
-    // Interim words appear instantly and self-correct as the engine refines them.
-    let interim = '', finals = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const t = e.results[i][0].transcript;
-      if (e.results[i].isFinal) finals += t; else interim += t;
-    }
-    if (finals.trim()) _dictBase = (_dictBase ? _dictBase + ' ' : '') + finals.trim();
-    box.value = _dictBase + (interim.trim() ? (_dictBase ? ' ' : '') + interim.trim() : '');
+    // Android-safe: rebuild the WHOLE session transcript from e.results every
+    // event rather than accumulating. Android Chrome re-delivers the same final
+    // phrases repeatedly; a full rebuild is idempotent so nothing can duplicate.
+    let session = '';
+    for (let i = 0; i < e.results.length; i++) session += e.results[i][0].transcript + ' ';
+    session = session.replace(/\s+/g, ' ').trim();
+    box.value = _dictBase ? (_dictBase + ' ' + session) : session;
     box.scrollTop = box.scrollHeight;
   };
   const reset = () => {
@@ -10046,7 +10083,8 @@ function viewRecordAttachment(idx, type, fileIdx) {
   if(!f || !f.data) return;
   const w = window.open();
   if(f.type?.startsWith('image/')) {
-    w.document.write(`<html><body style="margin:0;background:#000;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="${f.data}" style="max-width:100%;max-height:100vh"></body></html>`);
+    w.document.write(`<html><body style="margin:0;background:#000;display:flex;align-items:center;justify-content:center;min-height:100vh"><img src="${f.data}" style="max-width:100%;max-height:100vh"><button id="backupCountdown" onclick="saveAndEmailBackup()" title="Force-save everything and email the backup now"></button>
+</body></html>`);
   } else {
     w.document.write(`<html><body style="margin:0"><embed src="${f.data}" type="application/pdf" width="100%" height="100%" style="position:fixed;inset:0"></body></html>`);
   }
@@ -10765,7 +10803,35 @@ function finishBackup(total, drafts, how, fname) {
   );
 }
 
+// ── BACKUP COUNTDOWN PILL ──
+// Counts down 60 minutes from the last backup; tapping it force-saves
+// everything and opens the email/share backup in one action.
+function saveAndEmailBackup() {
+  if (typeof forceSaveAllData === 'function') { _suppressExitSave = false; forceSaveAllData(); }
+  emailBackup();
+}
+
+function updateBackupCountdown() {
+  const el = document.getElementById('backupCountdown');
+  if (!el) return;
+  const nonDraft = (typeof patientLog !== 'undefined') ? patientLog.filter(r => !r.isDraft).length : 0;
+  if (nonDraft === 0) { el.style.display = 'none'; return; }
+  el.style.display = 'flex';
+  const last = getLastBackupTime();
+  const lastT = last ? new Date(last).getTime() : (window._sessionStart || Date.now());
+  const remain = lastT + 60 * 60000 - Date.now();
+  if (remain <= 0) {
+    el.classList.add('overdue');
+    el.textContent = '💾 Backup overdue — tap to email now';
+  } else {
+    el.classList.remove('overdue');
+    const m = Math.ceil(remain / 60000);
+    el.textContent = '💾 Backup in ' + m + ' min — tap to send now';
+  }
+}
+
 // ── 📧 EMAIL / SHARE BACKUP ──
+
 // Phones (https): native share sheet with the backup file attached — pick
 // Outlook/NHSmail and send. Desktop fallback: downloads the dated file and
 // opens a pre-addressed draft (browsers cannot attach files automatically).
